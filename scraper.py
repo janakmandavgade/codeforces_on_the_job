@@ -15,9 +15,74 @@ import aiohttp
 from bs4 import BeautifulSoup, NavigableString, Tag
 
 # Use mirror by default because some regions/IPs get Cloudflare 403 on codeforces.com HTML pages.
-WEB_BASE = "https://mirror.codeforces.com"
-API_BASE = f"{WEB_BASE}/api"
-TUTORIAL_KEYWORDS = ("tutorial", "editorial")
+WEB_BASE_CANDIDATES = (
+    "https://mirror.codeforces.com",
+    "https://codeforces.com",
+)
+WEB_BASE = WEB_BASE_CANDIDATES[0]
+API_BASE_CANDIDATES = (
+    "https://codeforces.com/api",
+    f"{WEB_BASE}/api",
+)
+ACTIVE_API_BASE = API_BASE_CANDIDATES[0]
+TUTORIAL_LABEL_KEYWORDS = (
+    "tutorial",
+    "editorial",
+    "analysis",
+    "solution",
+    "solutions",
+    "writeup",
+    "write-up",
+    "post-contest",
+    "commentary",
+    "upsolving",
+)
+TUTORIAL_URL_KEYWORDS = (
+    "tutorial",
+    "editorial",
+    "analysis",
+    "solution",
+    "solutions",
+    "writeup",
+    "write-up",
+    "upsolving",
+    "razbor",
+    "post-contest",
+)
+TUTORIAL_CONTEXT_KEYWORDS = (
+    "announcement",
+    "round",
+    "educational",
+    "div.",
+    "codeforces",
+    "cf",
+)
+NON_ENGLISH_TUTORIAL_MARKERS = (
+    "(ru)",
+    "[ru]",
+    " russian",
+    "russian ",
+    "lang=ru",
+    "locale=ru",
+    "/ru/",
+    "разбор",
+    "обзор",
+    "(cn)",
+    "[cn]",
+    "(zh)",
+    "[zh]",
+    " chinese",
+    "chinese ",
+    "lang=zh",
+    "locale=zh",
+    "lang=cn",
+    "locale=cn",
+    "/zh/",
+    "/cn/",
+    "中文版",
+    "题解",
+    "教程",
+)
 INVALID_PATH_CHARS = r'[<>:"/\\|?*\x00-\x1F]'
 PDF_FALLBACK_WARNED = False
 FAILED_TXT_MARKERS = (
@@ -136,6 +201,29 @@ class BrowserPDFRenderer:
             await self._launch_browser()
             self._render_count = 0
 
+    async def _wait_for_mathjax(self, page):
+        try:
+            await page.evaluate(
+                """
+                async () => {
+                    const mj = window.MathJax;
+                    if (!mj) return;
+                    try {
+                        if (mj.startup && mj.startup.promise) {
+                            await mj.startup.promise;
+                        }
+                        if (typeof mj.typesetPromise === "function") {
+                            await mj.typesetPromise();
+                        }
+                    } catch (e) {
+                        return;
+                    }
+                }
+                """
+            )
+        except Exception:
+            pass
+
     async def render_url_to_pdf(
         self,
         url: str,
@@ -152,40 +240,44 @@ class BrowserPDFRenderer:
             self._active_renders += 1
         try:
             for _ in range(self.render_retries):
-                page = await self._context.new_page()
-                try:
-                    await page.goto(url, wait_until=self.wait_until, timeout=self.navigation_timeout_ms)
-                    if expected_selector:
-                        await page.wait_for_selector(expected_selector, timeout=self.content_timeout_ms)
-                    if self.settle_ms > 0:
-                        await page.wait_for_timeout(self.settle_ms)
+                for candidate_url in codeforces_url_candidates(url):
+                    page = await self._context.new_page()
                     try:
-                        temp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    await page.pdf(
-                        path=str(temp_path),
-                        format="A4",
-                        print_background=True,
-                        prefer_css_page_size=True,
-                        margin={"top": "12mm", "right": "10mm", "bottom": "12mm", "left": "10mm"},
-                    )
-                    os.replace(temp_path, output_path)
-                    async with self._state_lock:
-                        self._render_count += 1
-                        if self._render_count >= self.restart_every:
-                            need_restart = True
-                    success = True
-                    break
-                except Exception:
-                    pass
-                finally:
-                    if temp_path.exists():
+                        await page.goto(candidate_url, wait_until=self.wait_until, timeout=self.navigation_timeout_ms)
+                        if expected_selector:
+                            await page.wait_for_selector(expected_selector, timeout=self.content_timeout_ms)
+                        await self._wait_for_mathjax(page)
+                        if self.settle_ms > 0:
+                            await page.wait_for_timeout(self.settle_ms)
                         try:
-                            temp_path.unlink()
+                            temp_path.unlink(missing_ok=True)
                         except OSError:
                             pass
-                    await page.close()
+                        await page.pdf(
+                            path=str(temp_path),
+                            format="A4",
+                            print_background=True,
+                            prefer_css_page_size=True,
+                            margin={"top": "12mm", "right": "10mm", "bottom": "12mm", "left": "10mm"},
+                        )
+                        os.replace(temp_path, output_path)
+                        async with self._state_lock:
+                            self._render_count += 1
+                            if self._render_count >= self.restart_every:
+                                need_restart = True
+                        success = True
+                        break
+                    except Exception:
+                        pass
+                    finally:
+                        if temp_path.exists():
+                            try:
+                                temp_path.unlink()
+                            except OSError:
+                                pass
+                        await page.close()
+                if success:
+                    break
         finally:
             do_restart = False
             async with self._state_lock:
@@ -226,8 +318,53 @@ def normalize_cf_url(url: str) -> str:
     return url
 
 
+def codeforces_url_candidates(url: str) -> list[str]:
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        return [urljoin(WEB_BASE, url)]
+
+    host = parsed.netloc.lower()
+    if "codeforces.com" not in host:
+        return [url]
+
+    candidates = []
+    for base_url in WEB_BASE_CANDIDATES:
+        base = urlparse(base_url)
+        candidate = urlunparse(
+            (base.scheme, base.netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+        )
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
 def natural_key(s: str):
     return [int(x) if x.isdigit() else x for x in re.findall(r"[A-Za-z]+|\d+", s)]
+
+
+def is_tutorial_link_candidate(label_text: str, full_url: str, contest_id: int) -> bool:
+    label = (label_text or "").lower()
+    href = (full_url or "").lower()
+    contest_token = str(contest_id)
+
+    if any(marker in label for marker in NON_ENGLISH_TUTORIAL_MARKERS):
+        return False
+    if any(marker in href for marker in NON_ENGLISH_TUTORIAL_MARKERS):
+        return False
+
+    if any(k in label for k in TUTORIAL_LABEL_KEYWORDS):
+        return True
+    if any(k in href for k in TUTORIAL_URL_KEYWORDS):
+        return True
+
+    # Some pages label this as "Announcement" and point to a blog entry.
+    if "/blog/entry/" in href:
+        if any(k in label for k in TUTORIAL_CONTEXT_KEYWORDS):
+            return True
+        if contest_token in label or f"/contest/{contest_token}" in href:
+            return True
+
+    return False
 
 
 def output_extension(output_format: str) -> str:
@@ -237,6 +374,33 @@ def output_extension(output_format: str) -> str:
 def retry_delay_seconds(attempt: int, base_seconds: float, max_seconds: float) -> float:
     exp = max(0, attempt - 1)
     return min(max_seconds, base_seconds * (2 ** min(exp, 8)))
+
+
+PDF_FORBIDDEN_MARKERS = (
+    "403 forbidden",
+    "nginx/1.27.4",
+    "error 403",
+    "access denied",
+)
+
+
+def pdf_contains_forbidden_marker(path: Path) -> bool:
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(str(path))
+        first_page_text = ""
+        if reader.pages:
+            first_page_text = reader.pages[0].extract_text() or ""
+        text = first_page_text.lower()
+        return any(marker in text for marker in PDF_FORBIDDEN_MARKERS)
+    except Exception:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return False
+        raw_lower = raw.lower()
+        return any(marker.encode("utf-8") in raw_lower for marker in PDF_FORBIDDEN_MARKERS)
 
 
 def is_valid_pdf_file(path: Path) -> bool:
@@ -253,7 +417,11 @@ def is_valid_pdf_file(path: Path) -> bool:
             if size > 2048:
                 f.seek(max(0, size - 2048))
             tail = f.read()
-        return b"%%EOF" in tail
+        if b"%%EOF" not in tail:
+            return False
+        if pdf_contains_forbidden_marker(path):
+            return False
+        return True
     except OSError:
         return False
 
@@ -281,6 +449,50 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     temp_path = path.with_name(path.name + ".tmp")
     temp_path.write_bytes(data)
     os.replace(temp_path, path)
+
+
+def contest_needs_tutorial_scan(contest_dir: Path, output_format: str, skip_existing: bool) -> bool:
+    if not skip_existing:
+        return True
+
+    valid_tutorial_found = False
+
+    for path in contest_dir.glob("*_tutorial_*"):
+        if not path.is_file():
+            continue
+
+        if path.suffix == ".tmp":
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+
+        if path.suffix == ".pdf":
+            if clean_if_broken_pdf(path):
+                valid_tutorial_found = True
+            else:
+                return True
+            continue
+
+        if path.suffix in {".md", ".txt"}:
+            if path.suffix == ".txt" and txt_has_failure_marker(path):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                return True
+            valid_tutorial_found = True
+            continue
+
+        if path.suffix == ".failed":
+            return True
+
+    failed_markers = list(contest_dir.glob("*_tutorial_*.failed.txt"))
+    if failed_markers:
+        return True
+
+    return not valid_tutorial_found
 
 
 def output_already_exists(file_base: Path, output_format: str) -> bool:
@@ -348,17 +560,42 @@ async def api_get(
     api_spacing_limiter: SpacingLimiter | None = None,
     rpm_limiter: RequestRateLimiter | None = None,
 ):
-    url = f"{API_BASE}/{path}"
-    if api_spacing_limiter is not None:
-        await api_spacing_limiter.acquire()
-    if rpm_limiter is not None:
-        await rpm_limiter.acquire()
-    async with session.get(url, timeout=60) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-        if data.get("status") != "OK":
-            raise RuntimeError(f"API error for {path}: {data}")
-        return data["result"]
+    global ACTIVE_API_BASE
+
+    ordered_bases = [ACTIVE_API_BASE] + [b for b in API_BASE_CANDIDATES if b != ACTIVE_API_BASE]
+    last_error = None
+
+    for base in ordered_bases:
+        url = f"{base}/{path}"
+        try:
+            if api_spacing_limiter is not None:
+                await api_spacing_limiter.acquire()
+            if rpm_limiter is not None:
+                await rpm_limiter.acquire()
+
+            async with session.get(url, timeout=60) as resp:
+                # Retry on endpoint-level blocking/outage.
+                if resp.status in (403, 429, 500, 502, 503, 504):
+                    last_error = RuntimeError(f"API endpoint blocked/unavailable: {resp.status} at {url}")
+                    continue
+                resp.raise_for_status()
+                data = await resp.json()
+                if data.get("status") != "OK":
+                    comment = str(data.get("comment", ""))
+                    # Host-agnostic API failures should not fail over.
+                    raise RuntimeError(f"API error for {path}: {comment or data}")
+
+                if base != ACTIVE_API_BASE:
+                    print(f"Switched API endpoint to: {base}")
+                    ACTIVE_API_BASE = base
+                return data["result"]
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
+            last_error = exc
+            continue
+
+    raise RuntimeError(
+        f"All API endpoints failed for {path}. Last error: {last_error}"
+    )
 
 
 def decode_html_response(resp: aiohttp.ClientResponse, raw: bytes) -> str:
@@ -390,23 +627,22 @@ async def fetch_html(
 ) -> str:
     backoff = 1.0
     for _ in range(retries):
-        try:
-            if page_spacing_limiter is not None:
-                await page_spacing_limiter.acquire()
-            if rpm_limiter is not None:
-                await rpm_limiter.acquire()
-            async with session.get(url, timeout=45) as resp:
-                if resp.status == 200:
-                    raw = await resp.read()
-                    return decode_html_response(resp, raw)
-                if resp.status in (429, 503):
-                    await asyncio.sleep(backoff)
-                    backoff *= 2
-                    continue
-                return ""
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            await asyncio.sleep(backoff)
-            backoff *= 2
+        for candidate_url in codeforces_url_candidates(url):
+            try:
+                if page_spacing_limiter is not None:
+                    await page_spacing_limiter.acquire()
+                if rpm_limiter is not None:
+                    await rpm_limiter.acquire()
+                async with session.get(candidate_url, timeout=45) as resp:
+                    if resp.status == 200:
+                        raw = await resp.read()
+                        return decode_html_response(resp, raw)
+                    if resp.status in (403, 429, 500, 502, 503, 504):
+                        continue
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+        await asyncio.sleep(backoff)
+        backoff *= 2
     return ""
 
 
@@ -444,20 +680,21 @@ async def fetch_pdf_bytes(
     rpm_limiter: RequestRateLimiter | None = None,
     timeout_seconds: int = 60,
 ) -> bytes | None:
-    try:
-        if page_spacing_limiter is not None:
-            await page_spacing_limiter.acquire()
-        if rpm_limiter is not None:
-            await rpm_limiter.acquire()
-        async with session.get(url, timeout=timeout_seconds) as resp:
-            if resp.status != 200:
-                return None
-            payload = await resp.read()
-            ctype = resp.headers.get("Content-Type", "")
-            if is_pdf_payload(ctype, payload):
-                return payload
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return None
+    for candidate_url in codeforces_url_candidates(url):
+        try:
+            if page_spacing_limiter is not None:
+                await page_spacing_limiter.acquire()
+            if rpm_limiter is not None:
+                await rpm_limiter.acquire()
+            async with session.get(candidate_url, timeout=timeout_seconds) as resp:
+                if resp.status != 200:
+                    continue
+                payload = await resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                if is_pdf_payload(ctype, payload):
+                    return payload
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            continue
     return None
 
 
@@ -698,18 +935,18 @@ async def fetch_contest_tutorial_links(
 
         soup = BeautifulSoup(html, "html.parser")
         for a in soup.select("a[href]"):
-            label = a.get_text(" ", strip=True).lower()
+            label = a.get_text(" ", strip=True)
             href = a.get("href", "").strip()
             full = normalize_cf_url(urljoin(WEB_BASE, href))
             if not href:
                 continue
             if not full.startswith(WEB_BASE):
                 continue
-            if any(k in label for k in TUTORIAL_KEYWORDS):
-                key = (label, full)
+            if is_tutorial_link_candidate(label, full, contest_id):
+                key = (label.lower(), full)
                 if key not in seen:
                     seen.add(key)
-                    links.append((a.get_text(" ", strip=True), full))
+                    links.append((label, full))
 
     return links
 
@@ -895,6 +1132,12 @@ async def save_contest_tutorials(
         contest_dir = out_root / f"{cid} - {sanitize_path_component(cname)}"
         contest_dir.mkdir(parents=True, exist_ok=True)
 
+        if not contest_needs_tutorial_scan(contest_dir, output_format, skip_existing):
+            skipped_existing += 1
+            if i % 100 == 0 or i == len(contest_items):
+                print(f"Tutorial discovery: {i}/{len(contest_items)} contests scanned")
+            continue
+
         tutorial_links = await fetch_contest_tutorial_links(
             sem,
             session,
@@ -908,7 +1151,6 @@ async def save_contest_tutorials(
                     f"{cid}_tutorial_{pos}_{sanitize_path_component(title, underscore_spaces=True)}"
                 )
                 if skip_existing and output_already_exists(file_base, output_format):
-                    skipped_existing += 1
                     continue
                 tutorial_tasks.append((cid, pos, title, url, file_base))
 
